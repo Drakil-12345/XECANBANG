@@ -71,12 +71,18 @@ static void apply_one(Motor_Handle_t *m,
     direction = (electrical > 0) ? 1 : -1;
     magnitude = (electrical > 0) ? electrical : -electrical;
 
-    /* Linear deadband compensation: add min_pwm on top of magnitude so the
-       controller keeps proportional slope right above gearbox static friction
-       instead of flattening 1..min_pwm into a bang-bang shelf. */
+    /* Smooth deadband compensation: ramp linearly up to min_pwm over 0..40 so
+       there is no step chatter across zero while eliminating static friction. */
     if (min_pwm > 0U)
     {
-        magnitude += (int32_t)min_pwm;
+        if (magnitude < 40)
+        {
+            magnitude = (magnitude * ((int32_t)min_pwm + 40)) / 40;
+        }
+        else
+        {
+            magnitude += (int32_t)min_pwm;
+        }
     }
 
     if (magnitude > (int32_t)m->pwm_max) magnitude = m->pwm_max;

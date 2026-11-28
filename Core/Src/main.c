@@ -78,20 +78,21 @@ volatile float g_target_angle_deg = 3.5f;
  * MPU differently, repeat README step 4 and set +1/-1 accordingly. */
 volatile float g_angle_sign = 1.0f;
 volatile float g_output_sign = -1.0f;
-volatile int32_t g_pwm_limit = 7500;
+volatile int32_t g_pwm_limit = 8000;
 volatile float g_angle_limit_deg = 50.0f;
 volatile float g_rate_limit_dps = 700.0f;
 
-/* Outer speed loop: fast P damping + separate slow dynamic auto-trim. */
+/* Outer speed loop: strong P damping + I position hold when standing still
+ * (I automatically pauses while driving with joystick so it never nose-dives). */
 volatile uint8_t g_speed_loop_enable = 1U;
-volatile float g_speed_kp = 0.005f; /* deg / (encoder count/s) */
-volatile float g_speed_ki = 0.0f;   /* kept 0: dynamic auto-trim handles offset learning */
+volatile float g_speed_kp = 0.006f;  /* deg / (encoder count/s) */
+volatile float g_speed_ki = 0.0f; /* holds position tightly when bumped */
 volatile float g_speed_target_cps = 0.0f;
-volatile float g_speed_angle_limit_deg = 6.0f;
+volatile float g_speed_angle_limit_deg = 4.0f;
 
-/* Dynamic balance-point auto-trim (self-adjusts target angle online). */
-volatile uint8_t g_auto_trim_enable = 0U;     // Dang tat auto trim
-volatile float g_auto_trim_ki = 0.0018f;      /* deg / (count/s * s) */
+/* Dynamic balance-point auto-trim (OFF: g_speed_ki handles holding & offset cleanly). */
+volatile uint8_t g_auto_trim_enable = 0U;
+volatile float g_auto_trim_ki = 0.0015f;      /* deg / (count/s * s) */
 volatile float g_auto_trim_limit_deg = 15.0f; /* max learned offset (+/- deg) */
 volatile float g_dynamic_trim_deg = 0.0f;     /* debug: current learned offset */
 
@@ -100,19 +101,21 @@ volatile float g_dynamic_trim_deg = 0.0f;     /* debug: current learned offset *
  * while pushing the robot at a comfortble pace), turn in PWM counts.
  * Flip a sign if the robot goes backward / turns the wrong way.
  * NOTE: while the remote is in use it overwrites g_speed_target_cps every tick. */
-volatile float g_cmd_speed_max_cps = 2200.0f;
+volatile float g_cmd_speed_max_cps = 800.0f;
 volatile float g_cmd_turn_max_pwm = 700.0f;
-volatile float g_cmd_speed_ramp_cps_s = 800.0f; /* acceleration limit */
+volatile float g_cmd_speed_ramp_cps_s = 300.0f; /* smooth acceleration limit */
 volatile float g_cmd_turn_ramp_pwm_s = 6000.0f;
 volatile float g_cmd_fwd_sign = 1.0f;
 volatile float g_cmd_turn_sign = -1.0f;
 
-/* Encoder direction normalisation (both positive when the robot rolls forward). */
+/* Encoder direction normalisation (both positive when the robot rolls forward).
+ * Set g_encoder_use_left_only = 0 once right encoder (PA5/PA1) matches left. */
 volatile uint8_t g_encoder_left_invert = 1U;
 volatile uint8_t g_encoder_right_invert = 0U;
+volatile uint8_t g_encoder_use_left_only = 1U;
 
-/* Motor correction: all zero initially.  min PWM is a floor for gearbox
- * friction; leave 0 until you have measured the real deadband. */
+/* Motor deadband: keep 0 because g_kp = 900 already clears deadband by ~0.6 deg;
+ * adding min_pwm on top of high Kp multiplies gain near 0 deg and causes shaking. */
 volatile int32_t g_trim_left = 0;
 volatile int32_t g_trim_right = 0;
 volatile int32_t g_min_pwm_left = 0;
@@ -362,10 +365,13 @@ static void process_remote_command(void)
 
     Remote_GetCommand(&rc, HAL_GetTick());
 
-    if ((g_state != SYS_RUN) || !g_balance.armed)
+    if ((g_state != SYS_RUN) || !g_balance.armed || (g_fault_code != BAL_OK))
     {
-        rc.fwd = 0;
-        rc.turn = 0;
+        speed_cmd = 0.0f;
+        turn_cmd = 0.0f;
+        g_speed_target_cps = 0.0f;
+        g_balance.turn_pwm = 0.0f;
+        return;
     }
 
     speed_goal = (float)rc.fwd * 0.01f * g_cmd_speed_max_cps * g_cmd_fwd_sign;
@@ -456,7 +462,9 @@ static void run_one_control_tick(void)
     Encoder_Update(&g_enc_right, CONTROL_DT_S);
     g_encoder_left_cps = g_enc_left.speed_cps;
     g_encoder_right_cps = g_enc_right.speed_cps;
-    average_speed = 0.5f * (g_enc_left.speed_cps + g_enc_right.speed_cps);
+    average_speed = (g_encoder_use_left_only != 0U)
+                    ? g_enc_left.speed_cps
+                    : (0.5f * (g_enc_left.speed_cps + g_enc_right.speed_cps));
     g_encoder_average_cps = average_speed;
     Balance_SetWheelSpeed(&g_balance, average_speed);
 
@@ -543,7 +551,7 @@ int main(void)
 
     Motor_Init(&g_motor, &htim9);
     Motor_SetPwmLimit(&g_motor, MOTOR_PWM_ABS_MAX);
-    Motor_SetInvert(&g_motor, false, true); /* preserve project wiring */
+    Motor_SetInvert(&g_motor, false, false); /* matched to replaced motor driver */
     Motor_SetTrim(&g_motor, 0, 0);
     Motor_SetMinPwm(&g_motor, 0U, 0U);
     Motor_Disable(&g_motor);

@@ -90,6 +90,7 @@ void Balance_Reset(Balance_t *b)
     b->speed_integral = 0.0f;
     b->speed_filtered_cps = 0.0f;
     b->speed_slow_cps = 0.0f;
+    b->turn_pwm = 0.0f;
     b->output_unclamped = 0.0f;
     b->output_pwm = 0.0f;
     b->stable_count = 0U;
@@ -194,9 +195,10 @@ Balance_Status_t Balance_Update(Balance_t *b,
         Motor_Enable(motor);
     }
 
-    /* Dynamic auto-trim: whenever the robot is upright and sustains a drift
-       or forward sprint, shift dynamic_trim_deg to pull it back to a stop. */
+    /* Dynamic auto-trim: pause while remote joystick is commanding motion
+       so driving or turning never corrupts dynamic_trim_deg. */
     if (b->auto_trim_enabled && (b->auto_trim_ki > 0.0f) &&
+        (fabsf(b->speed_target_cps) < 1.0f) && (fabsf(b->turn_pwm) < 1.0f) &&
         (fabsf(angle - target) < 15.0f) && (fabsf(rate) < 100.0f))
     {
         float slow_err = b->speed_slow_cps - b->speed_target_cps;
@@ -224,21 +226,35 @@ Balance_Status_t Balance_Update(Balance_t *b,
     if (b->speed_loop_enabled)
     {
         float speed_error = b->speed_filtered_cps - b->speed_target_cps;
+        bool is_driving = (fabsf(b->speed_target_cps) >= 1.0f);
+        float max_lean = b->speed_angle_limit_deg;
+
+        if (is_driving && (max_lean > 4.5f))
+        {
+            max_lean = 4.5f;
+        }
+
         if (b->speed_ki > 0.0f)
         {
-            float max_int = b->speed_angle_limit_deg / b->speed_ki;
-            if (max_int > b->speed_integral_limit) max_int = b->speed_integral_limit;
-            b->speed_integral += speed_error * dt_s;
-            b->speed_integral = clampf_local(b->speed_integral, -max_int, max_int);
+            if (!is_driving)
+            {
+                float max_int = max_lean / b->speed_ki;
+                if (max_int > b->speed_integral_limit) max_int = b->speed_integral_limit;
+                b->speed_integral += speed_error * dt_s;
+                b->speed_integral = clampf_local(b->speed_integral, -max_int, max_int);
+            }
+            else
+            {
+                /* Prevent integral windup & nose-dive while driving with joystick. */
+                b->speed_integral *= 0.98f;
+            }
         }
         else
         {
             b->speed_integral = 0.0f;
         }
         speed_adjust = b->speed_kp * speed_error + b->speed_ki * b->speed_integral;
-        speed_adjust = clampf_local(speed_adjust,
-                                    -b->speed_angle_limit_deg,
-                                     b->speed_angle_limit_deg);
+        speed_adjust = clampf_local(speed_adjust, -max_lean, max_lean);
         target -= b->angle_sign * speed_adjust;
     }
     else

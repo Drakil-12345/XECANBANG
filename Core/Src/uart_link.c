@@ -1,5 +1,6 @@
 #include "uart_link.h"
 #include "main.h"
+#include <stddef.h>
 
 #define RX_SIZE 256U   /* power of two */
 #define TX_SIZE 512U   /* power of two */
@@ -60,9 +61,15 @@ int UartLink_ReadByte(void)
 
 bool UartLink_Write(const uint8_t *data, uint16_t len)
 {
-    uint16_t head = s_tx_head;
-    uint16_t used = (uint16_t)((head - s_tx_tail) & (TX_SIZE - 1U));
-    uint16_t free_space = (uint16_t)(TX_SIZE - 1U - used);
+    uint16_t head;
+    uint16_t used;
+    uint16_t free_space;
+
+    if ((data == NULL) || (len == 0U)) return false;
+
+    head = s_tx_head;
+    used = (uint16_t)((head - s_tx_tail) & (TX_SIZE - 1U));
+    free_space = (uint16_t)(TX_SIZE - 1U - used);
 
     if (len > free_space) return false;
 
@@ -72,7 +79,10 @@ bool UartLink_Write(const uint8_t *data, uint16_t len)
         head = (uint16_t)((head + 1U) & (TX_SIZE - 1U));
     }
     s_tx_head = head;
-    USART2->CR1 |= USART_CR1_TXEIE;   /* start / continue transmission */
+
+    __disable_irq();
+    USART2->CR1 |= USART_CR1_TXEIE;   /* atomic enable vs TXE ISR disable */
+    __enable_irq();
     return true;
 }
 
@@ -80,7 +90,7 @@ void USART2_IRQHandler(void)
 {
     uint32_t sr = USART2->SR;
 
-    if (sr & (USART_SR_RXNE | USART_SR_ORE))
+    if (sr & (USART_SR_RXNE | USART_SR_ORE | USART_SR_FE | USART_SR_NE))
     {
         uint8_t byte = (uint8_t)USART2->DR;   /* reading DR also clears ORE/FE/NE */
         if ((sr & (USART_SR_FE | USART_SR_NE | USART_SR_ORE)) == 0U)
