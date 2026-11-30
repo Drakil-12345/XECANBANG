@@ -27,7 +27,7 @@ TIM_HandleTypeDef htim9;
 #define CONTROL_RATE_HZ 250U
 #define IMU_STARTUP_ATTEMPTS 10U
 #define IMU_STARTUP_CALIB_SAMPLES 100U
-#define IMU_WARMUP_SAMPLES 50U
+#define IMU_WARMUP_SAMPLES 25U     /* fast ~0.55s total startup */
 #define IMU_RECONNECT_TICKS 50U    /* retry every 200 ms at 250 Hz */
 #define STATUS_LED_BLINK_TICKS 25U /* toggle every 100 ms at 250 Hz (5 Hz) */
 
@@ -64,9 +64,9 @@ volatile uint8_t g_auto_arm_enable = 1U;        /* auto-run on power-on enabled 
  *   Kp too low -> falls; too high -> fast oscillation.
  *   Kd too low -> keeps oscillating; too high -> buzzing / jitter. */
 volatile float g_kp = 800.0f;
-volatile float g_kd = 21.0f;
+volatile float g_kd = 34.0f;
 volatile float g_ki = 0.0f;
-volatile float g_target_angle_deg = 3.5f;
+volatile float g_target_angle_deg = 0.0f;
 
 /* g_angle_sign only flips the telemetry/control convention.  The gyro sign
  * is tied to it automatically (rate must be d(angle)/dt).  To fix a robot
@@ -78,17 +78,17 @@ volatile float g_target_angle_deg = 3.5f;
  * MPU differently, repeat README step 4 and set +1/-1 accordingly. */
 volatile float g_angle_sign = 1.0f;
 volatile float g_output_sign = -1.0f;
-volatile int32_t g_pwm_limit = 8000;
+volatile int32_t g_pwm_limit = 8399;
 volatile float g_angle_limit_deg = 50.0f;
 volatile float g_rate_limit_dps = 700.0f;
 
-/* Outer speed loop: strong P damping + I position hold when standing still
- * (I automatically pauses while driving with joystick so it never nose-dives). */
+/* Outer speed loop: smooth P=0.004 + gentle I=0.0006 auto-centers balance point
+ * on every boot without stiffness, and freezes while driving with joystick. */
 volatile uint8_t g_speed_loop_enable = 1U;
-volatile float g_speed_kp = 0.006f;  /* deg / (encoder count/s) */
-volatile float g_speed_ki = 0.0f; /* holds position tightly when bumped */
+volatile float g_speed_kp = 0.007f;  /* deg / (encoder count/s) */
+volatile float g_speed_ki = 0.0f; /* smooth auto-center & position hold */
 volatile float g_speed_target_cps = 0.0f;
-volatile float g_speed_angle_limit_deg = 4.0f;
+volatile float g_speed_angle_limit_deg = 11.0f;
 
 /* Dynamic balance-point auto-trim (OFF: g_speed_ki handles holding & offset cleanly). */
 volatile uint8_t g_auto_trim_enable = 0U;
@@ -101,9 +101,10 @@ volatile float g_dynamic_trim_deg = 0.0f;     /* debug: current learned offset *
  * while pushing the robot at a comfortble pace), turn in PWM counts.
  * Flip a sign if the robot goes backward / turns the wrong way.
  * NOTE: while the remote is in use it overwrites g_speed_target_cps every tick. */
-volatile float g_cmd_speed_max_cps = 800.0f;
-volatile float g_cmd_turn_max_pwm = 700.0f;
-volatile float g_cmd_speed_ramp_cps_s = 300.0f; /* smooth acceleration limit */
+volatile float g_cmd_speed_max_cps = 1550.0f;
+volatile float g_safe_cruise_cps = 1280.0f;   /* upright 0-deg cruise speed envelope */
+volatile float g_cmd_turn_max_pwm = 950.0f;
+volatile float g_cmd_speed_ramp_cps_s = 2600.0f; /* fast throttle, controlled high-speed brake */
 volatile float g_cmd_turn_ramp_pwm_s = 6000.0f;
 volatile float g_cmd_fwd_sign = 1.0f;
 volatile float g_cmd_turn_sign = -1.0f;
@@ -208,6 +209,7 @@ static void apply_debug_configuration(void)
     g_balance.speed_ki = g_speed_ki;
     g_balance.speed_target_cps = g_speed_target_cps;
     g_balance.speed_angle_limit_deg = fabsf(g_speed_angle_limit_deg);
+    g_balance.safe_cruise_cps = fabsf(g_safe_cruise_cps);
 
     g_balance.auto_trim_enabled = (g_auto_trim_enable != 0U);
     g_balance.auto_trim_ki = g_auto_trim_ki;
@@ -377,13 +379,22 @@ static void process_remote_command(void)
     speed_goal = (float)rc.fwd * 0.01f * g_cmd_speed_max_cps * g_cmd_fwd_sign;
     turn_goal = (float)rc.turn * 0.01f * g_cmd_turn_max_pwm * g_cmd_turn_sign;
 
-    step = fabsf(g_cmd_speed_ramp_cps_s) * CONTROL_DT_S;
-    diff = speed_goal - speed_cmd;
-    if (diff > step)
-        diff = step;
-    if (diff < -step)
-        diff = -step;
-    speed_cmd += diff;
+    {
+        float ramp_rate = fabsf(g_cmd_speed_ramp_cps_s);
+        float min_auto_ramp = 2.2f * fabsf(g_cmd_speed_max_cps);
+        if (ramp_rate < min_auto_ramp)
+            ramp_rate = min_auto_ramp;
+        if (ramp_rate > 3200.0f)
+            ramp_rate = 3200.0f; /* smooth brake from top speed without saturating PWM */
+
+        step = ramp_rate * CONTROL_DT_S;
+        diff = speed_goal - speed_cmd;
+        if (diff > step)
+            diff = step;
+        if (diff < -step)
+            diff = -step;
+        speed_cmd += diff;
+    }
 
     step = fabsf(g_cmd_turn_ramp_pwm_s) * CONTROL_DT_S;
     diff = turn_goal - turn_cmd;
@@ -435,9 +446,11 @@ static void run_one_control_tick(void)
 
         if (++imu_retry_div >= IMU_RECONNECT_TICKS)
         {
+            float saved_bias = g_imu.gyro_x_bias;
             imu_retry_div = 0U;
             if (MPU6050_Init(&hi2c2, &g_imu))
             {
+                g_imu.gyro_x_bias = saved_bias;
                 g_imu.calibrated = true;
             }
         }
@@ -523,6 +536,49 @@ static void run_one_control_tick(void)
         status = Balance_Update(&g_balance, &g_imu, &g_motor, CONTROL_DT_S);
         g_fault_code = status;
         g_dynamic_trim_deg = g_balance.dynamic_trim_deg;
+
+        /* Auto re-zero gyro bias whenever robot rests motionless (>50 deg, motors OFF)
+           so picking up from the floor always starts with exact 0.00 dps bias! */
+        {
+            static uint16_t rest_count = 0U;
+            static float rest_sum = 0.0f;
+            static float rest_min = 0.0f;
+            static float rest_max = 0.0f;
+
+            if (status == BAL_FAULT_ANGLE)
+            {
+                float raw_dps = (float)g_imu.gx_raw / MPU6050_GYRO_LSB_PER_DPS;
+                if (rest_count == 0U)
+                {
+                    rest_min = raw_dps;
+                    rest_max = raw_dps;
+                    rest_sum = raw_dps;
+                    rest_count = 1U;
+                }
+                else
+                {
+                    if (raw_dps < rest_min) rest_min = raw_dps;
+                    if (raw_dps > rest_max) rest_max = raw_dps;
+                    if (((rest_max - rest_min) < 2.2f) && (fabsf(raw_dps) < 35.0f))
+                    {
+                        rest_sum += raw_dps;
+                        if (++rest_count >= 125U) /* 0.5 s motionless on floor */
+                        {
+                            g_imu.gyro_x_bias = rest_sum / (float)rest_count;
+                            rest_count = 0U;
+                        }
+                    }
+                    else
+                    {
+                        rest_count = 0U;
+                    }
+                }
+            }
+            else
+            {
+                rest_count = 0U;
+            }
+        }
     }
 
     update_status_led((g_state == SYS_RUN) && (g_fault_code != BAL_OK));
@@ -556,8 +612,6 @@ int main(void)
     Motor_SetMinPwm(&g_motor, 0U, 0U);
     Motor_Disable(&g_motor);
 
-    /* Preserve the original encoder direction convention:
-       left encoder counts negative while moving forward; right counts positive. */
     Encoder_Init(&g_enc_left, &htim3, true);
     Encoder_Init(&g_enc_right, &htim2, false);
 

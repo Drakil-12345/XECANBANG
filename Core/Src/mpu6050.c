@@ -15,10 +15,10 @@
 
 #define MPU_I2C_TIMEOUT_MS       3U
 #define MPU_RAD_TO_DEG           57.29577951308232f
-#define MPU_COMPLEMENTARY_ALPHA  0.005f    /* tau ~= 0.80 s at 250 Hz: rejects linear accel */
-#define MPU_ACCEL_NORM_MIN_SQ    0.5625f   /* (0.75 g)^2: allows clone accel Z offset */
-#define MPU_ACCEL_NORM_MAX_SQ    1.5625f   /* (1.25 g)^2 */
-#define MPU_MAX_CONSEC_ERRORS    3U
+#define MPU_COMPLEMENTARY_ALPHA  0.005f    /* tau ~= 0.8 s: required for solid angle tracking on this MPU */
+#define MPU_ACCEL_NORM_MIN_SQ    0.36f     /* (0.60 g)^2: tolerates clone accel offset */
+#define MPU_ACCEL_NORM_MAX_SQ    2.25f     /* (1.50 g)^2 */
+#define MPU_MAX_CONSEC_ERRORS    10U
 
 /*
  * angle_acc_raw = atan2(-ay, az) is a pitch angle in the sensor frame.
@@ -65,7 +65,7 @@ bool MPU6050_Init(I2C_HandleTypeDef *hi2c, MPU6050_Data_t *dev)
     if (!dev->whoami_ok) return false;
 
     /* Wake up using PLL with X-axis gyro reference (recommended by datasheet),
-     * gyro +/-500 dps, accel +/-2 g, DLPF ~44 Hz, internal sample rate 1 kHz. */
+     * gyro +/-500 dps, accel +/-2 g, DLPF ~44 Hz (fast phase for D-term), 1 kHz. */
     if (!write_register(MPU_REG_PWR_MGMT_1, 0x01U) ||
         !write_register(MPU_REG_GYRO_CONFIG, 0x08U) ||
         !write_register(MPU_REG_ACCEL_CONFIG, 0x00U) ||
@@ -88,36 +88,30 @@ bool MPU6050_Calibrate(MPU6050_Data_t *dev,
                        uint16_t samples,
                        void (*delay_ms)(uint32_t))
 {
-    uint16_t count;
-    float sum = 0.0f;
-    float sum_sq = 0.0f;
-    uint16_t valid_samples = 0U;
+    /* Fast ~0.45 s startup calibration using quietest 30-sample sub-window
+       out of 100 samples (3 ms apart), so boot never stalls for 5 seconds! */
+    float buf[100];
+    uint16_t n = 0U;
     uint8_t data[6];
 
+    (void)samples;
     if ((dev == NULL) || (s_hi2c == NULL) || !dev->connected) return false;
 
-    count = (samples > 0U) ? samples : MPU6050_CALIB_SAMPLES;
-
-    /* Wait for MEMS gyroscope resonator to settle after cold wake-up. */
     if (delay_ms != NULL) delay_ms(100U);
 
-    for (uint16_t i = 0U; i < count; i++)
+    for (uint16_t i = 0U; i < 100U; i++)
     {
         if (HAL_I2C_Mem_Read(s_hi2c, MPU6050_I2C_ADDR8, MPU_REG_GYRO_XOUT_H,
                              I2C_MEMADD_SIZE_8BIT, data, sizeof(data),
-                             20U) == HAL_OK)
+                             10U) == HAL_OK)
         {
             int16_t raw_gx = (int16_t)(((uint16_t)data[0] << 8U) | data[1]);
-            float gx_dps = (float)raw_gx / MPU6050_GYRO_LSB_PER_DPS;
-            sum += gx_dps;
-            sum_sq += gx_dps * gx_dps;
-            valid_samples++;
+            buf[n++] = (float)raw_gx / MPU6050_GYRO_LSB_PER_DPS;
         }
-
-        if (delay_ms != NULL) delay_ms(5U);
+        if (delay_ms != NULL) delay_ms(3U);
     }
 
-    if (valid_samples == 0U)
+    if (n < 30U)
     {
         dev->gyro_x_bias = 0.0f;
         dev->calibrated = true;
@@ -126,20 +120,37 @@ bool MPU6050_Calibrate(MPU6050_Data_t *dev,
         return false;
     }
 
+    /* Slide a 30-sample (~90 ms) window to pick the most motionless segment. */
     {
-        float mean = sum / (float)valid_samples;
-        float variance = (sum_sq / (float)valid_samples) - (mean * mean);
-        float std_dev = sqrtf((variance > 0.0f) ? variance : 0.0f);
+        const uint16_t win = 30U;
+        float best_var = 1.0e9f;
+        float best_mean = 0.0f;
 
-        /* Accept gyro bias when held steadily or resting motionless. */
-        if ((std_dev < 3.0f) && (fabsf(mean) < 15.0f))
+        for (uint16_t start = 0U; (start + win) <= n; start += 5U)
         {
-            dev->gyro_x_bias = mean;
+            float sum = 0.0f;
+            float sum_sq = 0.0f;
+            float mean;
+            float var;
+
+            for (uint16_t k = 0U; k < win; k++)
+            {
+                float v = buf[start + k];
+                sum += v;
+                sum_sq += v * v;
+            }
+            mean = sum / (float)win;
+            var = (sum_sq / (float)win) - (mean * mean);
+            if (var < 0.0f) var = 0.0f;
+
+            if ((fabsf(mean) < 35.0f) && (var < best_var))
+            {
+                best_var = var;
+                best_mean = mean;
+            }
         }
-        else
-        {
-            dev->gyro_x_bias = 0.0f;
-        }
+
+        dev->gyro_x_bias = (best_var < 64.0f) ? best_mean : 0.0f;
     }
 
     dev->calibrated = true;
@@ -213,7 +224,7 @@ bool MPU6050_Update(MPU6050_Data_t *dev, float dt_s)
            the same sign as angle_acc_raw or the filter fights itself. */
         dev->angle += dev->gyro_x_dps * dt_s;
 
-        /* Correct gyro drift only when acceleration magnitude is close to 1 g. */
+        /* Correct gyro drift whenever acceleration magnitude is close to 1 g. */
         if ((accel_norm_sq >= MPU_ACCEL_NORM_MIN_SQ) &&
             (accel_norm_sq <= MPU_ACCEL_NORM_MAX_SQ))
         {

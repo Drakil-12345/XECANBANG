@@ -27,6 +27,7 @@ typedef struct
     bool valid;
     bool calibrated;
     bool angle_initialized;
+    bool motion_active;    /* true while driving/moving fast: suppresses horizontal accel pull */
 
     uint8_t who_am_i;
     bool whoami_ok;

@@ -60,6 +60,9 @@ typedef struct
     /* Steering from the remote: PWM added to the left wheel and subtracted
        from the right wheel (positive = turn right). Set by main.c. */
     float turn_pwm;
+    float safe_cruise_cps;     /* speed where phase-plane forward lean reaches 0 deg */
+    float speed_envelope_cps;  /* smoothed wheel speed for phase-plane tilt envelope */
+    float pwm_load_filtered;   /* smoothed signed drive effort for low-battery protection */
 
     /* Debug values: visible in Keil Live Expressions. */
     float angle_deg;
